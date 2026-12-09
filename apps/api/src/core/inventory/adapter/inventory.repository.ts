@@ -1,8 +1,10 @@
 import { Effect } from "effect";
 import { randomUUID } from "crypto";
 import { and, asc, eq, gte, lt, lte, sql } from "drizzle-orm";
-import { roundMoney, todayBusinessDate } from "@gold-platform/types";
+import { todayBusinessDate } from "@gold-platform/types";
 import { Database, DrizzleClient, RepositoryError } from "../../../infrastructure/db/client.js";
+import { purities } from "../../../infrastructure/db/schema/master.schema.js";
+import { planDecrement } from "../application/decrement-plan.js";
 import {
     inventoryBalance, inventoryMovements,
     stockGainAdjustments, stockLossAdjustments, productSwitchAdjustments,
@@ -43,54 +45,42 @@ const isInsufficient = (e: unknown): e is { available: number; requested: number
 
 /**
  * Locks a pool, checks it covers the weight, and removes it at the pool's own live WAC.
- * Returns the cost taken out.
+ * Returns what actually left: the weights and the cost, which the caller's movement must carry so
+ * the ledger stays the record the balance is reconstructable from. `planDecrement` decides them.
  *
  * Written against an `Executor` rather than the client so the standalone `decrementBalance` and
  * the composite operations below share one implementation — the lock, the sufficiency check and
  * the rate must not drift between the paths that use them.
+ *
+ * `costDelta` is rounded to satang inside the plan because it is used twice: written to the
+ * movement's `numeric(18,2)` `cost_delta` and subtracted from the pool's `total_cost`. Unrounded,
+ * Postgres quantizes the first and subtracts every digit of the second, and ledger and balance
+ * drift apart a fraction of a satang per movement.
  */
 async function decrementWithin(tx: Executor, key: BalanceKey, weightGb: number, weightGm: number) {
+    const purityRows = await tx.select({ unitOfMeasure: purities.unitOfMeasure })
+        .from(purities).where(eq(purities.id, key.purityId)).execute()
     const rows = await tx.select().from(inventoryBalance).where(balanceWhere(key)).for('update').execute()
 
-    const balance = rows[0]
-    const available = balance?.totalWeightGb ?? 0
-    if (!balance || available < weightGb) {
-        throw { [INSUFFICIENT]: true, available, requested: weightGb }
+    const plan = planDecrement(rows[0], purityRows[0]?.unitOfMeasure ?? 'gb', weightGb, weightGm)
+    if (plan._tag === 'Insufficient') {
+        throw { [INSUFFICIENT]: true, available: plan.available, requested: plan.requested }
     }
 
-    // live WAC — safe from divide-by-zero: available >= weightGb > 0 here
-    const rate = balance.totalWeightGb > 0 ? balance.totalCost / balance.totalWeightGb : 0
-    /**
-     * Rounded once, here, because this figure is used twice: it is written to the movement's
-     * `cost_delta` and it is subtracted from the pool's `total_cost` below.
-     *
-     * Unrounded, those two disagree. `cost_delta` is a `numeric(18,2)`, so Postgres quantizes it on
-     * insert, while the balance update interpolates the raw double into a `numeric` expression and
-     * subtracts every digit of it. The ledger would then say one thing and the balance another, by
-     * a fraction of a satang per movement, compounding — and the ledger is supposed to be the
-     * record the balances are reconstructable from.
-     *
-     * `rate` itself is deliberately *not* rounded: it is an intermediate that is never stored, and
-     * quantizing a per-gold-baht rate to satang before multiplying would introduce far more error
-     * than it removes.
-     */
-    const costDelta = roundMoney(weightGb * rate)
-
-    // A pool drained to nothing must not keep a fraction of a satang of cost behind: the next
-    // increment would average against a rate built from weight that is no longer there. Zero is
-    // the honest value for an empty pool, so the residue is cleared rather than carried.
-    const emptied = balance.totalWeightGb - weightGb <= 0
-
+    // An emptied pool is set to zero outright rather than subtracted down to rounding residue:
+    // the next increment would otherwise average against weight and cost that are no longer there.
     await tx.update(inventoryBalance)
-        .set({
-            totalWeightGb: sql`${inventoryBalance.totalWeightGb} - ${weightGb}`,
-            totalWeightGm: sql`${inventoryBalance.totalWeightGm} - ${weightGm}`,
-            totalCost: emptied ? 0 : sql`${inventoryBalance.totalCost} - ${costDelta}`,
-        })
+        .set(plan.emptied
+            ? { totalWeightGb: 0, totalWeightGm: 0, totalCost: 0 }
+            : {
+                totalWeightGb: sql`${inventoryBalance.totalWeightGb} - ${plan.weightGb}`,
+                totalWeightGm: sql`${inventoryBalance.totalWeightGm} - ${plan.weightGm}`,
+                totalCost: sql`${inventoryBalance.totalCost} - ${plan.costDelta}`,
+            })
         .where(balanceWhere(key))
         .execute()
 
-    return costDelta
+    return plan
 }
 
 /** Adds weight and cost to a pool, creating the row when the pool is new. */
@@ -157,10 +147,15 @@ class InventoryRepository implements ForInventoriesRepository {
     }) {
         return Effect.tryPromise({
             try: () => this.db.transaction(async (tx) => {
-                const costDelta = await decrementWithin(tx, req.key, req.weightGb, req.weightGm)
+                const taken = await decrementWithin(tx, req.key, req.weightGb, req.weightGm)
                 await tx.insert(stockLossAdjustments).values(req.adjustment).execute()
-                await tx.insert(inventoryMovements).values({ ...req.movement, costDelta: -costDelta }).execute()
-                return costDelta
+                await tx.insert(inventoryMovements).values({
+                    ...req.movement,
+                    weightGbDelta: -taken.weightGb,
+                    weightGmDelta: -taken.weightGm,
+                    costDelta: -taken.costDelta,
+                }).execute()
+                return taken.costDelta
             }),
             catch: (e) => isInsufficient(e)
                 ? new InsufficientStockError({ requested: e.requested, available: e.available })
@@ -188,14 +183,15 @@ class InventoryRepository implements ForInventoriesRepository {
     }) {
         return Effect.tryPromise({
             try: () => this.db.transaction(async (tx) => {
-                const costDelta = await decrementWithin(tx, req.from, req.weightGb, req.weightGm)
+                const taken = await decrementWithin(tx, req.from, req.weightGb, req.weightGm)
+                const { costDelta } = taken
 
                 // the switch conserves value: what leaves the source pool is exactly what the
                 // destination is credited with
                 await upsertWithin(tx, {
                     ...req.to,
-                    totalWeightGb: req.weightGb,
-                    totalWeightGm: req.weightGm,
+                    totalWeightGb: taken.weightGb,
+                    totalWeightGm: taken.weightGm,
                     totalCost: costDelta,
                 })
 
@@ -206,8 +202,14 @@ class InventoryRepository implements ForInventoriesRepository {
                 const adjustment = inserted[0]
 
                 await tx.insert(inventoryMovements).values([
-                    { ...req.fromMovement, referenceId: adjustment.id, costDelta: -costDelta },
-                    { ...req.toMovement, referenceId: adjustment.id, costDelta },
+                    {
+                        ...req.fromMovement, referenceId: adjustment.id,
+                        weightGbDelta: -taken.weightGb, weightGmDelta: -taken.weightGm, costDelta: -costDelta,
+                    },
+                    {
+                        ...req.toMovement, referenceId: adjustment.id,
+                        weightGbDelta: taken.weightGb, weightGmDelta: taken.weightGm, costDelta,
+                    },
                 ]).execute()
 
                 return adjustment
@@ -271,7 +273,7 @@ class InventoryRepository implements ForInventoriesRepository {
         return Effect.tryPromise({
             try: () => this.db.transaction(async (tx) => {
                 for (const entry of entries) {
-                    const costDelta = await decrementWithin(tx, entry, entry.weightGb, entry.weightGm);
+                    const taken = await decrementWithin(tx, entry, entry.weightGb, entry.weightGm);
 
                     await tx.insert(inventoryMovements).values({
                         id: randomUUID(),
@@ -281,9 +283,9 @@ class InventoryRepository implements ForInventoriesRepository {
                         productTypeId: entry.productTypeId,
                         referenceType: entry.referenceType,
                         referenceId: entry.referenceId,
-                        weightGbDelta: -entry.weightGb,
-                        weightGmDelta: -entry.weightGm,
-                        costDelta: -costDelta,
+                        weightGbDelta: -taken.weightGb,
+                        weightGmDelta: -taken.weightGm,
+                        costDelta: -taken.costDelta,
                         notes: null,
                         // as on the way in: the day the gold left, not the day the order is dated
                         movementDate: todayBusinessDate(),
